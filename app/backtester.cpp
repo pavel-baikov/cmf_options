@@ -4,21 +4,30 @@
 
 #include <deque>
 #include <exception>
+#include <filesystem>
 #include <iostream>
 
 int main(int argc, char** argv) {
   if (argc != 2) {
-    std::cerr << "usage: backtester <path/to/file.zip>\n";
+    std::cerr << "usage: backtester <path/to/file.json|file.zip>\n";
     return 1;
   }
 
   try {
-    TempDirectory temp;
-    const auto extracted = extractZip(argv[1], temp.path());
-    const auto files = findNdjsonFiles(extracted);
-    if (files.empty()) {
-      std::cerr << "no .mbo.json files found in archive\n";
-      return 1;
+    const std::filesystem::path arg(argv[1]);
+    std::vector<std::filesystem::path> files;
+
+    std::unique_ptr<TempDirectory> temp;
+    if (arg.extension() == ".zip") {
+      temp = std::make_unique<TempDirectory>();
+      const auto extracted = extractZip(arg, temp->path());
+      files = findNdjsonFiles(extracted);
+      if (files.empty()) {
+        std::cerr << "no .mbo.json files found in archive\n";
+        return 1;
+      }
+    } else {
+      files.push_back(arg);
     }
 
     std::deque<MarketDataEvent> first;
@@ -39,9 +48,9 @@ int main(int argc, char** argv) {
         }
         last.push_back(event);
         if (total == 0) {
-          first_ts = event.ts_event;
+          first_ts = event.ts_recv;
         }
-        last_ts = event.ts_event;
+        last_ts = event.ts_recv;
         ++total;
       }
     }
@@ -58,8 +67,8 @@ int main(int argc, char** argv) {
 
     std::cout << "summary\n";
     std::cout << "total messages: " << total << '\n';
-    std::cout << "first timestamp: " << first_ts << '\n';
-    std::cout << "last timestamp: " << last_ts << '\n';
+    std::cout << "first timestamp (ts_recv): " << first_ts << '\n';
+    std::cout << "last timestamp (ts_recv): " << last_ts << '\n';
   } catch (const std::exception& e) {
     std::cerr << "error: " << e.what() << '\n';
     return 1;

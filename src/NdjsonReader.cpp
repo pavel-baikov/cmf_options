@@ -2,220 +2,292 @@
 
 #include <algorithm>
 #include <charconv>
-#include <cctype>
-#include <nlohmann/json.hpp>
+#include <cmath>
+#include <cstring>
+#include <iostream>
 #include <stdexcept>
+
+// ─── zero-allocation JSON scanner ────────────────────────────────────────────
+//
+// Operates entirely on the raw line buffer; no heap allocations, no copies.
+// Handles the full Databento MBO NDJSON schema.
 
 namespace {
 
-void skipSpace(const char*& p) {
-  while (*p != '\0' && std::isspace(static_cast<unsigned char>(*p))) {
-    ++p;
-  }
-}
+// ── helpers ──────────────────────────────────────────────────────────────────
 
-bool parseUnsignedAt(const char* p, uint64_t& value) {
-  skipSpace(p);
-  if (*p == '"') {
-    ++p;
-    const char* end = p;
-    while (*end != '\0' && *end != '"') {
-      ++end;
-    }
-    auto result = std::from_chars(p, end, value);
-    return result.ec == std::errc{} && result.ptr == end;
-  }
-  const char* end = p;
-  while (*end != '\0' && std::isdigit(static_cast<unsigned char>(*end))) {
-    ++end;
-  }
-  auto result = std::from_chars(p, end, value);
-  return result.ec == std::errc{} && result.ptr == end;
-}
-
-bool parseIntAt(const char* p, int64_t& value) {
-  skipSpace(p);
-  const char* end = p;
-  if (*end == '-') {
-    ++end;
-  }
-  while (*end != '\0' && std::isdigit(static_cast<unsigned char>(*end))) {
-    ++end;
-  }
-  auto result = std::from_chars(p, end, value);
-  return result.ec == std::errc{} && result.ptr == end;
-}
-
-bool parseFixedPrice(const char* p, int64_t& value) {
-  skipSpace(p);
-  if (std::equal(p, p + 4, "null")) {
-    value = UNDEF_PRICE;
-    return true;
-  }
-  if (*p != '"') {
-    return parseIntAt(p, value);
-  }
-  ++p;
-
-  bool negative = false;
-  if (*p == '-') {
-    negative = true;
-    ++p;
-  }
-
-  uint64_t whole = 0;
-  while (std::isdigit(static_cast<unsigned char>(*p))) {
-    whole = whole * 10 + static_cast<uint64_t>(*p - '0');
-    ++p;
-  }
-
-  uint64_t frac = 0;
-  uint64_t scale = 100000000ULL;
-  if (*p == '.') {
-    ++p;
-    while (std::isdigit(static_cast<unsigned char>(*p)) && scale > 0) {
-      frac += static_cast<uint64_t>(*p - '0') * scale;
-      scale /= 10;
-      ++p;
-    }
-    while (std::isdigit(static_cast<unsigned char>(*p))) {
-      ++p;
-    }
-  }
-
-  if (*p != '"') {
-    return false;
-  }
-
-  const uint64_t magnitude = whole * 1000000000ULL + frac;
-  value = negative ? -static_cast<int64_t>(magnitude) : static_cast<int64_t>(magnitude);
-  return true;
-}
-
-int parse2(const char* p) {
-  return (p[0] - '0') * 10 + (p[1] - '0');
-}
-
-int parse4(const char* p) {
-  return (p[0] - '0') * 1000 + (p[1] - '0') * 100 + (p[2] - '0') * 10 +
-         (p[3] - '0');
-}
-
-int64_t daysFromCivil(int y, unsigned m, unsigned d) {
-  y -= m <= 2;
+// Days since 1970-01-01 for a civil calendar date (Hinnant algorithm).
+static int64_t daysFromCivil(int y, int m, int d) noexcept {
+  y -= (m <= 2);
   const int era = (y >= 0 ? y : y - 399) / 400;
   const unsigned yoe = static_cast<unsigned>(y - era * 400);
-  const unsigned doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
-  const unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-  return era * 146097 + static_cast<int>(doe) - 719468;
+  const unsigned doy = (153u * static_cast<unsigned>(m + (m > 2 ? -3 : 9)) + 2u) / 5u
+                       + static_cast<unsigned>(d) - 1u;
+  const unsigned doe = yoe * 365u + yoe / 4u - yoe / 100u + doy;
+  return static_cast<int64_t>(era) * 146097LL + static_cast<int64_t>(doe) - 719468LL;
 }
 
-bool parseTimestamp(const char* p, uint64_t& value) {
-  skipSpace(p);
-  if (std::equal(p, p + 4, "null")) {
-    value = UNDEF_TIMESTAMP;
-    return true;
-  }
-  if (*p != '"') {
-    return parseUnsignedAt(p, value);
-  }
-  ++p;
-  if (std::char_traits<char>::length(p) < 20) {
-    return false;
+static inline int p2(const char* c) noexcept {
+  return (c[0] - '0') * 10 + (c[1] - '0');
+}
+static inline int p4(const char* c) noexcept {
+  return (c[0] - '0') * 1000 + (c[1] - '0') * 100 + (c[2] - '0') * 10 + (c[3] - '0');
+}
+
+// ── Scanner ───────────────────────────────────────────────────────────────────
+
+struct Scanner {
+  const char* p;
+  const char* end;
+
+  void skipWs() noexcept {
+    while (p < end && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r'))
+      ++p;
   }
 
-  const int year = parse4(p);
-  const int month = parse2(p + 5);
-  const int day = parse2(p + 8);
-  const int hour = parse2(p + 11);
-  const int minute = parse2(p + 14);
-  const int second = parse2(p + 17);
-  p += 19;
-
-  uint64_t nanos = 0;
-  uint64_t scale = 100000000ULL;
-  if (*p == '.') {
+  // Consume a quoted string starting at *p=='"'.
+  // Sets [out_s, out_e) to the content (interior, no quotes).
+  // Advances p past the closing '"'.
+  bool readStr(const char*& out_s, const char*& out_e) noexcept {
+    if (p >= end || *p != '"') return false;
     ++p;
-    while (std::isdigit(static_cast<unsigned char>(*p)) && scale > 0) {
-      nanos += static_cast<uint64_t>(*p - '0') * scale;
-      scale /= 10;
+    out_s = p;
+    while (p < end) {
+      if (*p == '\\') { p += 2; continue; }
+      if (*p == '"') { out_e = p++; return true; }
       ++p;
     }
-    while (std::isdigit(static_cast<unsigned char>(*p))) {
-      ++p;
-    }
-  }
-  if (*p != 'Z') {
     return false;
   }
 
-  const int64_t days = daysFromCivil(year, static_cast<unsigned>(month), static_cast<unsigned>(day));
-  const uint64_t seconds = static_cast<uint64_t>(days) * 86400ULL +
-                           static_cast<uint64_t>(hour) * 3600ULL +
-                           static_cast<uint64_t>(minute) * 60ULL +
-                           static_cast<uint64_t>(second);
-  value = seconds * 1000000000ULL + nanos;
+  // Skip any JSON value; advances p past it.
+  bool skipVal() noexcept {
+    skipWs();
+    if (p >= end) return false;
+    switch (*p) {
+      case '"': {
+        const char *s, *e;
+        return readStr(s, e);
+      }
+      case '{': case '[': {
+        const char open = *p, close = (open == '{') ? '}' : ']';
+        ++p;
+        int depth = 1;
+        while (p < end && depth > 0) {
+          if (*p == '"') {
+            ++p;
+            while (p < end && *p != '"') {
+              if (*p == '\\') ++p;
+              ++p;
+            }
+            if (p < end) ++p;
+          } else {
+            if (*p == open) ++depth;
+            else if (*p == close) --depth;
+            ++p;
+          }
+        }
+        return depth == 0;
+      }
+      case 'n': p += 4; return true;  // null
+      case 't': p += 4; return true;  // true
+      case 'f': p += 5; return true;  // false
+      default: {
+        while (p < end &&
+               (*p == '-' || *p == '+' || (*p >= '0' && *p <= '9') ||
+                *p == '.' || *p == 'e' || *p == 'E'))
+          ++p;
+        return true;
+      }
+    }
+  }
+};
+
+// ── value parsers that advance p ─────────────────────────────────────────────
+
+// Parse an unsigned integer, optionally quoted. Advances p past the value.
+static bool scanUint(const char*& p, const char* end, uint64_t& out) noexcept {
+  while (p < end && (*p == ' ' || *p == '\t')) ++p;
+  if (p >= end) return false;
+  const bool quoted = (*p == '"');
+  if (quoted) ++p;
+  const char* start = p;
+  while (p < end && *p >= '0' && *p <= '9') ++p;
+  if (p == start) return false;
+  auto r = std::from_chars(start, p, out);
+  if (r.ec != std::errc{} || r.ptr != p) return false;
+  if (quoted) {
+    if (p >= end || *p != '"') return false;
+    ++p;
+  }
   return true;
 }
 
-bool parseJsonUnsigned(const nlohmann::json& value, uint64_t& out) {
-  if (value.is_string()) {
-    const auto& s = value.get_ref<const std::string&>();
-    auto result = std::from_chars(s.data(), s.data() + s.size(), out);
-    return result.ec == std::errc{} && result.ptr == s.data() + s.size();
-  }
-  if (value.is_number_unsigned()) {
-    out = value.get<uint64_t>();
-    return true;
-  }
-  if (value.is_number_integer()) {
-    const auto v = value.get<int64_t>();
-    if (v < 0) {
-      return false;
-    }
-    out = static_cast<uint64_t>(v);
-    return true;
-  }
-  return false;
-}
+// Parse a fixed-precision price (null, "decimal", or raw integer). Advances p.
+static bool scanPrice(const char*& p, const char* end, int64_t& out) noexcept {
+  while (p < end && (*p == ' ' || *p == '\t')) ++p;
+  if (p >= end) return false;
 
-bool parseJsonTimestamp(const nlohmann::json& value, uint64_t& out) {
-  if (value.is_null()) {
-    out = UNDEF_TIMESTAMP;
-    return true;
-  }
-  if (value.is_string()) {
-    std::string encoded = "\"";
-    encoded += value.get_ref<const std::string&>();
-    encoded += "\"";
-    return parseTimestamp(encoded.c_str(), out);
-  }
-  return parseJsonUnsigned(value, out);
-}
-
-bool parseJsonPrice(const nlohmann::json& value, int64_t& out) {
-  if (value.is_null()) {
+  if (p + 4 <= end && std::memcmp(p, "null", 4) == 0) {
     out = UNDEF_PRICE;
+    p += 4;
     return true;
   }
-  if (value.is_string()) {
-    std::string encoded = "\"";
-    encoded += value.get_ref<const std::string&>();
-    encoded += "\"";
-    return parseFixedPrice(encoded.c_str(), out);
-  }
-  if (value.is_number_integer()) {
-    out = value.get<int64_t>();
+
+  if (*p == '"') {
+    ++p;
+    bool neg = (p < end && *p == '-');
+    if (neg) ++p;
+    uint64_t whole = 0;
+    while (p < end && *p >= '0' && *p <= '9')
+      whole = whole * 10 + static_cast<uint64_t>(*p++ - '0');
+    uint64_t frac = 0;
+    uint64_t scale = 100000000ULL;
+    if (p < end && *p == '.') {
+      ++p;
+      while (p < end && *p >= '0' && *p <= '9' && scale > 0) {
+        frac += static_cast<uint64_t>(*p++ - '0') * scale;
+        scale /= 10;
+      }
+      while (p < end && *p >= '0' && *p <= '9') ++p;
+    }
+    if (p >= end || *p != '"') return false;
+    ++p;
+    const uint64_t mag = whole * 1000000000ULL + frac;
+    if (mag > static_cast<uint64_t>(INT64_MAX)) return false;
+    out = neg ? -static_cast<int64_t>(mag) : static_cast<int64_t>(mag);
     return true;
   }
-  if (value.is_number_float()) {
-    const auto s = value.dump();
-    return parseFixedPrice(s.c_str(), out);
+
+  // Raw integer (already in fixed-precision)
+  bool neg = (p < end && *p == '-');
+  if (neg) ++p;
+  const char* start = p;
+  while (p < end && *p >= '0' && *p <= '9') ++p;
+  if (p == start) return false;
+  uint64_t mag = 0;
+  auto r = std::from_chars(start, p, mag);
+  if (r.ec != std::errc{} || r.ptr != p) return false;
+  if (mag > static_cast<uint64_t>(INT64_MAX)) return false;
+  out = neg ? -static_cast<int64_t>(mag) : static_cast<int64_t>(mag);
+  return true;
+}
+
+// Parse a UTC timestamp (null, "YYYY-MM-DDThh:mm:ss[.nnnnnnnnn]Z", or raw ns).
+// Advances p past the value.
+static bool scanTimestamp(const char*& p, const char* end, uint64_t& out) noexcept {
+  while (p < end && (*p == ' ' || *p == '\t')) ++p;
+  if (p >= end) return false;
+
+  if (p + 4 <= end && std::memcmp(p, "null", 4) == 0) {
+    out = UNDEF_TIMESTAMP;
+    p += 4;
+    return true;
   }
-  return false;
+
+  if (*p == '"') {
+    ++p;
+    // Distinguish ISO 8601 from a quoted integer
+    if (p + 4 < end && p[4] == '-') {
+      // ISO 8601: YYYY-MM-DDThh:mm:ss...Z
+      if (p + 19 > end) return false;
+      if (p[4] != '-' || p[7] != '-' || p[10] != 'T' ||
+          p[13] != ':' || p[16] != ':')
+        return false;
+      const int yr = p4(p), mo = p2(p + 5), da = p2(p + 8);
+      const int hr = p2(p + 11), mi = p2(p + 14), sc = p2(p + 17);
+      p += 19;
+      uint64_t ns = 0;
+      uint64_t scale = 100000000ULL;
+      if (p < end && *p == '.') {
+        ++p;
+        while (p < end && *p >= '0' && *p <= '9' && scale > 0) {
+          ns += static_cast<uint64_t>(*p++ - '0') * scale;
+          scale /= 10;
+        }
+        while (p < end && *p >= '0' && *p <= '9') ++p;
+      }
+      if (p >= end || *p != 'Z') return false;
+      ++p;
+      if (p >= end || *p != '"') return false;
+      ++p;
+      const int64_t days = daysFromCivil(yr, mo, da);
+      const uint64_t secs =
+          static_cast<uint64_t>(days) * 86400ULL +
+          static_cast<uint64_t>(hr) * 3600ULL +
+          static_cast<uint64_t>(mi) * 60ULL +
+          static_cast<uint64_t>(sc);
+      out = secs * 1000000000ULL + ns;
+      return true;
+    }
+    // Quoted integer
+    const char* start = p;
+    while (p < end && *p >= '0' && *p <= '9') ++p;
+    if (p == start) return false;
+    auto r = std::from_chars(start, p, out);
+    if (r.ec != std::errc{} || r.ptr != p) return false;
+    if (p >= end || *p != '"') return false;
+    ++p;
+    return true;
+  }
+
+  // Raw unsigned integer (nanoseconds since epoch)
+  const char* start = p;
+  while (p < end && *p >= '0' && *p <= '9') ++p;
+  if (p == start) return false;
+  auto r = std::from_chars(start, p, out);
+  return r.ec == std::errc{} && r.ptr == p;
+}
+
+// ── main event parser ─────────────────────────────────────────────────────────
+
+// Parse the nested "hd" object directly into event.
+// sc.p must be at the opening '{'.
+static bool parseHd(Scanner& sc, MarketDataEvent& ev) noexcept {
+  if (sc.p >= sc.end || *sc.p != '{') return false;
+  ++sc.p;
+  sc.skipWs();
+
+  bool ok_event = false, ok_pub = false, ok_inst = false;
+
+  while (sc.p < sc.end && *sc.p != '}') {
+    const char *ks, *ke;
+    if (!sc.readStr(ks, ke)) return false;
+    sc.skipWs();
+    if (sc.p >= sc.end || *sc.p != ':') return false;
+    ++sc.p;
+    sc.skipWs();
+
+    const std::size_t klen = static_cast<std::size_t>(ke - ks);
+
+    if (klen == 8 && std::memcmp(ks, "ts_event", 8) == 0) {
+      if (!scanTimestamp(sc.p, sc.end, ev.ts_event)) return false;
+      ok_event = true;
+    } else if (klen == 12 && std::memcmp(ks, "publisher_id", 12) == 0) {
+      uint64_t v;
+      if (!scanUint(sc.p, sc.end, v)) return false;
+      ev.publisher_id = static_cast<uint16_t>(v);
+      ok_pub = true;
+    } else if (klen == 13 && std::memcmp(ks, "instrument_id", 13) == 0) {
+      uint64_t v;
+      if (!scanUint(sc.p, sc.end, v)) return false;
+      ev.instrument_id = static_cast<uint32_t>(v);
+      ok_inst = true;
+    } else {
+      if (!sc.skipVal()) return false;
+    }
+
+    sc.skipWs();
+    if (sc.p < sc.end && *sc.p == ',') { ++sc.p; sc.skipWs(); }
+  }
+
+  if (sc.p < sc.end) ++sc.p;  // closing '}'
+  return ok_event && ok_pub && ok_inst;
 }
 
 }  // namespace
+
+// ── public API ────────────────────────────────────────────────────────────────
 
 NdjsonEventReader::NdjsonEventReader(const std::filesystem::path& path)
     : path_(path), input_(path) {
@@ -226,63 +298,87 @@ NdjsonEventReader::NdjsonEventReader(const std::filesystem::path& path)
 
 bool NdjsonEventReader::next(MarketDataEvent& event) {
   while (std::getline(input_, line_)) {
-    if (line_.empty()) {
-      continue;
-    }
-    if (parseMarketDataEvent(line_, event)) {
-      return true;
-    }
+    if (line_.empty()) continue;
+    if (parseMarketDataEvent(line_, event)) return true;
+    std::cerr << "warning: skipping unparseable line in " << path_ << '\n';
   }
   return false;
 }
 
 bool parseMarketDataEvent(const std::string& line, MarketDataEvent& event) {
-  try {
-    const auto j = nlohmann::json::parse(line);
-    const auto& hd = j.at("hd");
+  const char* s = line.c_str();
+  const char* end = s + line.size();
+  Scanner sc{s, end};
+  sc.skipWs();
+  if (sc.p >= sc.end || *sc.p != '{') return false;
+  ++sc.p;
+  sc.skipWs();
 
-    uint64_t publisher = 0;
-    uint64_t instrument = 0;
-    uint64_t size = 0;
-    uint64_t order = 0;
-    uint64_t flags_value = 0;
+  bool ok_recv = false, ok_hd = false, ok_action = false, ok_side = false;
+  bool ok_price = false, ok_size = false, ok_order = false, ok_flags = false;
 
-    const auto action = j.at("action").get<std::string>();
-    const auto side = j.at("side").get<std::string>();
-    if (action.empty() || side.empty() ||
-        !parseJsonTimestamp(j.at("ts_recv"), event.ts_recv) ||
-        !parseJsonTimestamp(hd.at("ts_event"), event.ts_event) ||
-        !parseJsonPrice(j.at("price"), event.price) ||
-        !parseJsonUnsigned(hd.at("publisher_id"), publisher) ||
-        !parseJsonUnsigned(hd.at("instrument_id"), instrument) ||
-        !parseJsonUnsigned(j.at("size"), size) ||
-        !parseJsonUnsigned(j.at("order_id"), order) ||
-        !parseJsonUnsigned(j.at("flags"), flags_value)) {
-      return false;
+  while (sc.p < sc.end && *sc.p != '}') {
+    const char *ks, *ke;
+    if (!sc.readStr(ks, ke)) return false;
+    sc.skipWs();
+    if (sc.p >= sc.end || *sc.p != ':') return false;
+    ++sc.p;
+    sc.skipWs();
+
+    const std::size_t klen = static_cast<std::size_t>(ke - ks);
+
+    if (klen == 7 && std::memcmp(ks, "ts_recv", 7) == 0) {
+      if (!scanTimestamp(sc.p, sc.end, event.ts_recv)) return false;
+      ok_recv = true;
+    } else if (klen == 2 && std::memcmp(ks, "hd", 2) == 0) {
+      if (!parseHd(sc, event)) return false;
+      ok_hd = true;
+    } else if (klen == 6 && std::memcmp(ks, "action", 6) == 0) {
+      const char *vs, *ve;
+      if (!sc.readStr(vs, ve) || ve == vs) return false;
+      event.action = *vs;
+      ok_action = true;
+    } else if (klen == 4 && std::memcmp(ks, "side", 4) == 0) {
+      const char *vs, *ve;
+      if (!sc.readStr(vs, ve) || ve == vs) return false;
+      event.side = *vs;
+      ok_side = true;
+    } else if (klen == 5 && std::memcmp(ks, "price", 5) == 0) {
+      if (!scanPrice(sc.p, sc.end, event.price)) return false;
+      ok_price = true;
+    } else if (klen == 4 && std::memcmp(ks, "size", 4) == 0) {
+      if (!scanUint(sc.p, sc.end, event.size)) return false;
+      ok_size = true;
+    } else if (klen == 8 && std::memcmp(ks, "order_id", 8) == 0) {
+      if (!scanUint(sc.p, sc.end, event.order_id)) return false;
+      ok_order = true;
+    } else if (klen == 5 && std::memcmp(ks, "flags", 5) == 0) {
+      uint64_t v;
+      if (!scanUint(sc.p, sc.end, v)) return false;
+      event.flags = static_cast<uint8_t>(v);
+      ok_flags = true;
+    } else {
+      if (!sc.skipVal()) return false;
     }
 
-    event.publisher_id = static_cast<uint16_t>(publisher);
-    event.instrument_id = static_cast<uint32_t>(instrument);
-    event.size = size;
-    event.order_id = order;
-    event.flags = static_cast<uint8_t>(flags_value);
-    event.action = action.front();
-    event.side = side.front();
-    return true;
-  } catch (const nlohmann::json::exception&) {
-    return false;
+    sc.skipWs();
+    if (sc.p < sc.end && *sc.p == ',') { ++sc.p; sc.skipWs(); }
   }
+
+  return ok_recv && ok_hd && ok_action && ok_side &&
+         ok_price && ok_size && ok_order && ok_flags;
 }
 
-std::vector<std::filesystem::path> findNdjsonFiles(const std::filesystem::path& root) {
+std::vector<std::filesystem::path> findNdjsonFiles(
+    const std::filesystem::path& root) {
   std::vector<std::filesystem::path> files;
-  for (const auto& entry : std::filesystem::recursive_directory_iterator(root)) {
-    if (!entry.is_regular_file()) {
-      continue;
-    }
-    const auto path = entry.path();
+  for (const auto& entry :
+       std::filesystem::recursive_directory_iterator(root)) {
+    if (!entry.is_regular_file()) continue;
+    const auto& path = entry.path();
     const auto name = path.filename().string();
-    if (path.extension() == ".json" && name.find(".mbo.") != std::string::npos) {
+    if (path.extension() == ".json" &&
+        name.find(".mbo.") != std::string::npos) {
       files.push_back(path);
     }
   }

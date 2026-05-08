@@ -1,0 +1,12 @@
+build/
+tmp/
+.repo.git/
+.venv/
+*.o
+*.a
+*.so
+*.zip
+*.pdf
+backtester
+backtester_mt
+.cache/
